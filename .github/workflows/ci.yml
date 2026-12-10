@@ -36,13 +36,14 @@ jobs:
         run: |
           GAMEPATH="$RUNNER_TEMP/mt-test"
           mkdir -p "$GAMEPATH/games" "$GAMEPATH/worlds/testworld"
+          # Symlink checkout as the dugaroo game
           ln -s "${{ github.workspace }}" "$GAMEPATH/games/dugaroo"
           cat > "$GAMEPATH/worlds/testworld/world.mt" <<'CONF'
-          gameid = dugaroo
-          backend = sqlite3
-          player_backend = sqlite3
-          auth_backend = sqlite3
-          CONF
+gameid = dugaroo
+backend = sqlite3
+player_backend = sqlite3
+auth_backend = sqlite3
+CONF
           echo "GAMEPATH=$GAMEPATH" >> "$GITHUB_ENV"
 
       - name: Start headless server (30s), check mod loads
@@ -50,6 +51,9 @@ jobs:
           LOG="$RUNNER_TEMP/server.log"
           # System install writes to /var/log/luanti by default; make it writable
           sudo mkdir -p /var/log/luanti && sudo chmod 777 /var/log/luanti
+          # LUANTI_GAME_PATH / MINETEST_GAME_PATH tells the server where to find games
+          LUANTI_GAME_PATH="$GAMEPATH/games" \
+          MINETEST_GAME_PATH="$GAMEPATH/games" \
           timeout 30s "$SERVER" \
             --world "$GAMEPATH/worlds/testworld" \
             --gameid dugaroo \
@@ -58,9 +62,14 @@ jobs:
           echo "--- server log ---"
           cat "$LOG" || true
 
-          # Fail on Lua errors in dugaroo mod
-          if grep -qiE "ERROR.*dugaroo|dugaroo.*error|Stack traceback" "$LOG" 2>/dev/null; then
+          # Fail only on Lua runtime errors inside the dugaroo mod (not "game not found")
+          if grep -qiE "LuaError.*dugaroo|\[dugaroo\].*error|Stack traceback" "$LOG" 2>/dev/null; then
             echo "FAIL: Lua errors detected in dugaroo mod"
+            exit 1
+          fi
+          # Also fail if the game itself wasn't found
+          if grep -qiE 'Game "dugaroo" not found|invalid gamespec' "$LOG" 2>/dev/null; then
+            echo "FAIL: game 'dugaroo' not found — check game path setup"
             exit 1
           fi
 
