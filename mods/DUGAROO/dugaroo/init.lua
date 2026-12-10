@@ -581,10 +581,13 @@ end
 local DUGAROO_ADMINS = { poopadoup = true, andrew = true }
 
 local ADMIN_PRIVS = {
-  interact=true, shout=true, give=true, teleport=true, settime=true,
+  interact=true, shout=true, teleport=true, settime=true,
   fly=true, fast=true, noclip=true, debug=true, ban=true, kick=true,
   server=true, privs=true,
-  -- creative intentionally excluded
+  -- give intentionally excluded: a compromised admin with give+on_place could
+  --   grant themselves ore items (blocked by on_place, but defense-in-depth).
+  --   Admins who need give can be granted it manually by another admin.
+  -- creative intentionally excluded: switches VoxeLibre to creative inventory.
 }
 
 -- ── Starter kit ───────────────────────────────────────────────────────────────
@@ -706,18 +709,19 @@ end)
 -- ── Admin commands ────────────────────────────────────────────────────────────
 
 minetest.register_chatcommand("dig_test", {
-  description = "Place Duglet ore at your feet for testing (admin)",
+  -- server priv required (not give): placing ore via set_node is a privileged
+  -- operation; give is excluded from ADMIN_PRIVS to reduce compromise surface.
+  description = "Place 3 Duglet ore blocks below you for QA testing (server priv)",
   privs = {server = true},
   func = function(name)
     local p = minetest.get_player_by_name(name)
     if not p then return false end
     local pos = p:get_pos()
-    -- Place 3 ore blocks just below the player
     for dy = -1, -3, -1 do
       local np = {x=math.floor(pos.x), y=math.floor(pos.y+dy), z=math.floor(pos.z)}
       minetest.set_node(np, {name="dugaroo:duglet_ore"})
     end
-    return true, "Placed 3 Duglet ore blocks below you. Dig them to test +1 Duglet each."
+    return true, "Placed 3 Duglet ore below you. Dig them → +3 Duglets in pouch. /pouch to verify."
   end,
 })
 
@@ -783,4 +787,4 @@ minetest.register_chatcommand("lucky_strike", {
   end,
 })
 
-minetest.log("action", "[dugaroo] mod loaded (G8.1: redteam fixes — /pay neg guard + recv cap)")
+minetest.log("action", "[dugaroo] mod loaded (G8.2: removed give from admin privs; redteam hardening)")
