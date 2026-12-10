@@ -48,15 +48,14 @@ jobs:
       - name: Start headless server (30s), check mod loads
         run: |
           LOG="$RUNNER_TEMP/server.log"
+          # --loglevel is not supported in older Ubuntu packages; capture stdout+stderr instead
           timeout 30s "$SERVER" \
             --world "$GAMEPATH/worlds/testworld" \
             --gameid dugaroo \
-            --config /dev/null \
-            --logfile "$LOG" \
-            --loglevel action 2>&1 | tee "$LOG" || true
+            --config /dev/null 2>&1 | tee "$LOG" || true
 
           echo "--- server log ---"
-          cat "$LOG" 2>/dev/null || tail -40 "$LOG" || true
+          cat "$LOG" || true
 
           # Fail on Lua errors in dugaroo mod
           if grep -qiE "ERROR.*dugaroo|dugaroo.*error|Stack traceback" "$LOG" 2>/dev/null; then
