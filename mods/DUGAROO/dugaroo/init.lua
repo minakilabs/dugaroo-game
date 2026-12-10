@@ -1,4 +1,4 @@
--- Dugaroo mod (G5). Earns real DUGL on Dingo testnet (and mainnet when live).
+-- Dugaroo mod (G6). Earns real DUGL on Dingo testnet (and mainnet when live).
 --
 -- Chain: Duglet Ore → dig → Nuggets (2-4) → craft 9×3×3 → Bar → 1 DUGL credit
 --
@@ -8,6 +8,12 @@
 --
 -- Events: ore_mined, bar_crafted, link, lucky_strike, pos_sample, player_afk,
 --         player_active, player_join → dugaroo_events/ AND antibot HTTP API.
+--
+-- G6 changes from G5:
+--   • Nugget texture: custom dugaroo_ore_overlay.png (was gold nugget — caused "gives GOLD" bug)
+--   • Bar texture: custom dugaroo_duglet.png (was gold ingot)
+--   • Single source of truth: this file lives in games/dugaroo/mods/DUGAROO/dugaroo/
+--     The worldmods/dugaroo/ override has been archived as worldmods/dugaroo_old/.
 
 local EVENTS_DIR   = minetest.get_worldpath() .. "/dugaroo_events"
 local ANTIBOT_URL  = "http://172.168.1.219:18431"
@@ -85,7 +91,8 @@ end
 
 minetest.register_craftitem("dugaroo:nugget", {
   description = "Duglet Nugget\n\nFound in Duglet ore underground.\nCraft 9 in a 3x3 grid to make a Duglet Bar.",
-  inventory_image = "mcl_core_gold_nugget.png^[colorize:#C87020:120",
+  -- G6: use custom ore-chip texture, NOT the gold nugget — that caused the "gives GOLD" confusion
+  inventory_image = "dugaroo_ore_overlay.png",
   stack_max = 64,
 })
 
@@ -95,7 +102,8 @@ minetest.register_craftitem("dugaroo:bar", {
     .. "Credits are funded from real Duglet (DUGL) mining rewards —\n"
     .. "you dig in-game, the coin is mined on the network.\n"
     .. "Use /link <address> to register your payout address.",
-  inventory_image = "default_gold_ingot.png^[colorize:#C87020:120",
+  -- G6: use custom Duglet coin icon, NOT the gold ingot
+  inventory_image = "dugaroo_duglet.png",
   stack_max = 64,
 })
 
@@ -173,12 +181,8 @@ minetest.register_craft({
 --      - challenge_pending=false → give nuggets + write event immediately.
 --      - HTTP error/timeout      → fail open (give nuggets, write event).
 --   3. If antibot unavailable: give nuggets + write event immediately.
---
--- "pending_digs" accumulates at most a few hundred ms until the LAN roundtrip
--- returns. The player sees a very brief delay, which is acceptable.
 
 local claimed_pos = {}
-local pending_digs = {}  -- name → list of {n=nuggets, event_tbl}
 
 local function do_credit(name, n, event_tbl)
   local player = minetest.get_player_by_name(name)
@@ -222,12 +226,8 @@ minetest.register_on_dignode(function(pos, oldnode, digger)
     timeout = 2,
   }, function(res)
     if res.code == 200 then
-      -- Parse challenge_pending out of the JSON without a full JSON parser.
       local cp = res.data:match('"challenge_pending"%s*:%s*(true)')
       if cp then
-        -- Hold credit; antibot will show a challenge and clear the flag
-        -- when the player passes. We log a "held" event so payout service
-        -- knows not to pay until cleared.
         event_tbl.held = 1
         write_event(event_tbl)
         minetest.chat_send_player(name,
@@ -328,10 +328,9 @@ end
 
 -- ── AFK tracking ──────────────────────────────────────────────────────────────
 
-local last_pos  = {}   -- name → {x, y, z, t}  (last seen pos + time)
-local afk_state = {}   -- name → bool
-
-local AFK_SECS = 30    -- seconds still before marking AFK
+local last_pos  = {}
+local afk_state = {}
+local AFK_SECS  = 30
 
 local function check_afk(player, now)
   local name = player:get_player_name()
@@ -362,6 +361,7 @@ local ADMIN_PRIVS = {
   interact=true, shout=true, give=true, teleport=true, settime=true,
   fly=true, fast=true, noclip=true, debug=true, ban=true, kick=true,
   server=true, privs=true,
+  -- creative intentionally excluded: granting it switches VoxeLibre to creative inventory
 }
 
 -- ── Starter kit ───────────────────────────────────────────────────────────────
@@ -369,7 +369,7 @@ local ADMIN_PRIVS = {
 local function give_starter_kit(player)
   local inv = player:get_inventory()
   for _, st in ipairs(inv:get_list("main") or {}) do
-    if not st:is_empty() then return end  -- not a new player
+    if not st:is_empty() then return end
   end
   inv:add_item("main", "mcl_tools:pick_wood")
   inv:add_item("main", "mcl_torches:torch 8")
@@ -410,7 +410,6 @@ minetest.register_on_joinplayer(function(player, last_login)
       "Admin on. /duglet_test for items. /lucky_strike to spawn a vein."))
   end
 
-  -- Tell antibot about the join
   local info = minetest.get_player_information(name) or {}
   ab_post({
     event      = "player_join",
@@ -430,8 +429,8 @@ end)
 
 -- ── Global step: HUD + antibot telemetry ─────────────────────────────────────
 
-local hud_t  = 0   -- HUD refresh every 2 s
-local ab_t   = 0   -- antibot pos sample + AFK check every 8 s
+local hud_t = 0
+local ab_t  = 0
 
 minetest.register_globalstep(function(dtime)
   hud_t = hud_t + dtime
@@ -530,4 +529,4 @@ minetest.register_chatcommand("lucky_strike", {
   end,
 })
 
-minetest.log("action", "[dugaroo] mod loaded (G5: antibot integration)")
+minetest.log("action", "[dugaroo] mod loaded (G6: texture fix + single-source gamefork)")
