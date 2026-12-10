@@ -1,21 +1,31 @@
--- Dugaroo mod (G7). Earns real DUGL on Dingo testnet (and mainnet when live).
+-- Dugaroo mod (G8). Earns real DUGL on Dingo testnet (and mainnet when live).
 --
--- Chain: Duglet Ore → dig → Nuggets (2-4) → craft 9×3×3 → Bar
---        → auto-redeemed to server-side Pouch (Duglet balance, never an item)
+-- Chain: Duglet Ore → dig → 1 Duglet credited to server-side Pouch immediately.
+--        No nuggets. No smelting. No items.
 --
--- G7 changes from G6:
---   • Server-side Duglet Pouch (mod_storage): balance never lives in inventory,
---     never drops on death, can't be stolen or exploited by item manipulation.
---   • Bar auto-redeems on craft: bar removed from inventory, N Duglets added to
---     pouch. Bar is NOT a tradeable item (only way to get Duglets is mine+craft).
---   • /pouch — check your Duglet balance.
---   • /pay <player> <amount> — propose a Duglet transfer; target must /pay_accept.
---   • /pay_accept <player> — confirm receipt of a pending /pay offer.
---   • /pay_cancel — cancel your outgoing /pay request.
---   • /town — teleport to the community hub (admin sets dugaroo_town_pos in conf).
---   • ACCOUNT_BOUND item table (populated by STORE mod) — these items are blocked
---     from future trade/shop systems (real-money items stay non-tradeable).
---   • Full audit log via write_event for every pouch change.
+-- G8 changes from G7:
+--   • Simplified to 1 ore block = 1 Duglet, straight to pouch. Andrew: "you find
+--     1 block = 1 duglet, no smelting." on_dignode now calls pouch_add(1) directly.
+--   • Nugget and bar items/recipes removed. Items kept registered (legacy stacks stay
+--     visible) but moved to _old section; no recipes; no on_craft interceptor.
+--   • Legacy conversion on join: nuggets ÷ 9 (floor) + bars → Duglets, logged.
+--   • Non-placeable ore: on_place returns itemstack unchanged + player message.
+--   • Rich vein tier (3rd ore registration): very rare deep cluster, 5-8 ore.
+--   • /dig_test command for local testing (admin: places ore near you, dig it).
+--
+-- ── Ore rarity + payout math (documented per Andrew's order) ──────────────────
+--   Shallow  (y -16  to -128): scarcity 7³=343  → ~0.0058 ore/m³, 2 ore/cluster
+--   Standard (y -129 to -512): scarcity 5³=125  → ~0.024  ore/m³, 3 ore/cluster
+--   Rich vein(y -200 to -400): scarcity 60³=216k→ ~0.000005 ore/m³, 5-8 ore/cluster
+--
+--   Practical yield (stone-tunneling player, ~25 blocks/min):
+--     Shallow:   25 × 0.0058 × 2 ≈  0.3 Duglets/min ≈  18/hr
+--     Standard:  25 × 0.024  × 3 ≈  1.8 Duglets/min ≈ 108/hr  (not all reachable)
+--     Blended active miner estimate: ~30-50 Duglets/hr worst-case
+--     Payout service enforces its own daily cap per player (dugaroo ledger).
+--   Rich veins: ~1 per 216,000 m³ — roughly 1 per large mine, 5-8 Duglets each.
+--   Lucky Strike: admin-triggered, mirrors real chain block find, no supply impact
+--   beyond the server's treasury.
 
 local EVENTS_DIR   = minetest.get_worldpath() .. "/dugaroo_events"
 local ANTIBOT_URL  = "http://172.168.1.219:18431"
@@ -31,7 +41,6 @@ if not http then
   minetest.log("warning", "[dugaroo] HTTP API not available — antibot integration disabled")
 end
 
--- Persistent mod storage (survives server restarts; holds pouch balances).
 local mod_store = minetest.get_mod_storage()
 
 -- ── Helpers ───────────────────────────────────────────────────────────────────
@@ -90,10 +99,6 @@ local function ab_post(tbl)
 end
 
 -- ── Server-side Duglet Pouch ──────────────────────────────────────────────────
---
--- Balance is stored in mod_storage, keyed "pouch_<playername>".
--- It is NEVER an inventory item. Death does not drop it. No player can read
--- or write another player's balance directly.
 
 local function pouch_get(name)
   return tonumber(mod_store:get_string("pouch_" .. name)) or 0
@@ -103,7 +108,6 @@ local function pouch_set(name, amount)
   mod_store:set_string("pouch_" .. name, tostring(math.max(0, math.floor(amount))))
 end
 
--- Add Duglets to a player's pouch and log the event. Returns new balance.
 local function pouch_add(name, amount, reason)
   local old = pouch_get(name)
   local new = old + math.floor(amount)
@@ -112,8 +116,6 @@ local function pouch_add(name, amount, reason)
   return new
 end
 
--- Deduct Duglets from a player's pouch. Returns true on success, false if
--- insufficient balance (never goes negative).
 local function pouch_deduct(name, amount, reason)
   local old = pouch_get(name)
   if old < amount then return false end
@@ -123,14 +125,7 @@ local function pouch_deduct(name, amount, reason)
   return true
 end
 
--- ── Account-bound item registry ───────────────────────────────────────────────
---
--- STORE session populates this table for items purchased with real money.
--- These items are blocked from /pay trades and future shop systems, so real
--- money can never be laundered into Duglets.
---
--- Usage (from store mod or another trusted mod):
---   dugaroo.register_account_bound("some_mod:some_item")
+-- ── Account-bound item registry (for STORE) ───────────────────────────────────
 
 dugaroo = dugaroo or {}
 local account_bound = {}
@@ -144,117 +139,68 @@ local function is_account_bound(itemname)
   return account_bound[itemname] == true
 end
 
--- ── Items ─────────────────────────────────────────────────────────────────────
-
-minetest.register_craftitem("dugaroo:nugget", {
-  description = "Duglet Nugget\n\nFound in Duglet ore underground.\nCraft 9 in a 3x3 grid to make a Duglet Bar.",
-  inventory_image = "dugaroo_ore_overlay.png",
-  stack_max = 64,
-})
-
-minetest.register_craftitem("dugaroo:bar", {
-  -- Bar is an intermediate craft result only. It auto-redeems to the server-side
-  -- pouch immediately when crafted. Players cannot hold bars long-term.
-  description = "Duglet Bar\n\nThis bar will be redeemed automatically.\nOne bar = one Duglet in your pouch.",
-  inventory_image = "dugaroo_duglet.png",
-  stack_max = 64,
-})
-
-minetest.register_craftitem("dugaroo:duglet", {
-  description = "Duglet (legacy — craft 9 into a Duglet Bar)",
-  inventory_image = "dugaroo_duglet.png",
-  stack_max = 64,
-})
-
-minetest.register_craft({
-  output = "dugaroo:bar",
-  recipe = {
-    {"dugaroo:duglet", "dugaroo:duglet", "dugaroo:duglet"},
-    {"dugaroo:duglet", "dugaroo:duglet", "dugaroo:duglet"},
-    {"dugaroo:duglet", "dugaroo:duglet", "dugaroo:duglet"},
-  }
-})
-
--- ── Ore ───────────────────────────────────────────────────────────────────────
+-- ── Ore node ─────────────────────────────────────────────────────────────────
 
 minetest.register_node("dugaroo:duglet_ore", {
-  description = "Duglet Ore\n\nMine it for Duglet Nuggets.",
+  description = "Duglet Ore\n\nMine it — each ore adds 1 Duglet to your pouch.",
   tiles = {"default_stone.png^dugaroo_ore_overlay.png"},
   is_ground_content = true,
-  groups = {pickaxey = 1, building_block = 1, material_stone = 1, cracky = 2},
-  drop = "",
+  groups = {
+    pickaxey = 1, building_block = 1, material_stone = 1, cracky = 2,
+    not_in_creative_inventory = 1,  -- never appears in creative menu
+  },
+  drop = "",   -- no item drop; on_dignode credits pouch
   sounds = minetest.registered_nodes[stone] and minetest.registered_nodes[stone].sounds or nil,
   _mcl_hardness = 3,
   _mcl_blast_resistance = 3,
+  _mcl_silk_touch_drop = "",   -- no silk-touch exploit: even with silk touch, no drop
+
+  -- Prevent players from placing this ore (anti-farm: can't re-place and re-dig).
+  on_place = function(itemstack, placer, pointed_thing)
+    if placer and placer:is_player() then
+      minetest.chat_send_player(placer:get_player_name(),
+        "Duglet ore cannot be placed. It only appears underground naturally.")
+    end
+    return itemstack   -- return unchanged — item not consumed
+  end,
 })
 
-minetest.register_ore({
+-- Ore spawn tiers
+minetest.register_ore({   -- shallow: accessible to new players
   ore_type = "scatter", ore = "dugaroo:duglet_ore", wherein = stone,
   clust_scarcity = 7*7*7, clust_num_ores = 2, clust_size = 2,
   y_min = -128, y_max = -16,
 })
-
-minetest.register_ore({
+minetest.register_ore({   -- standard deep tier
   ore_type = "scatter", ore = "dugaroo:duglet_ore", wherein = stone,
   clust_scarcity = 5*5*5, clust_num_ores = 3, clust_size = 2,
   y_min = -512, y_max = -129,
 })
-
--- ── Crafting: 9 nuggets → 1 bar ──────────────────────────────────────────────
-
-minetest.register_craft({
-  output = "dugaroo:bar",
-  recipe = {
-    {"dugaroo:nugget", "dugaroo:nugget", "dugaroo:nugget"},
-    {"dugaroo:nugget", "dugaroo:nugget", "dugaroo:nugget"},
-    {"dugaroo:nugget", "dugaroo:nugget", "dugaroo:nugget"},
-  }
+minetest.register_ore({   -- rich vein: very rare, deep, 5-8 ore per cluster
+  ore_type = "scatter", ore = "dugaroo:duglet_ore", wherein = stone,
+  clust_scarcity = 60*60*60, clust_num_ores = 7, clust_size = 4,
+  y_min = -400, y_max = -200,
 })
 
--- ── Bar → Pouch auto-redemption ───────────────────────────────────────────────
+-- ── Ore-dig: 1 ore = 1 Duglet, server-side only ───────────────────────────────
 --
--- When a bar is crafted, intercept the result: return an empty ItemStack so
--- the bar never lands in the player's inventory. Instead, add Duglets to their
--- server-side pouch. This means bars cannot be traded, dropped, or stolen.
--- The payout service receives a bar_crafted event (for real DUGL chain credit).
-
-minetest.register_on_craft(function(itemstack, player, old_craft_grid, craft_inv)
-  if not player then return end
-  if itemstack:get_name() ~= "dugaroo:bar" then return end
-
-  local name = player:get_player_name()
-  local n = itemstack:get_count()
-
-  -- Add to server-side pouch (never to inventory)
-  local new_bal = pouch_add(name, n, "bar_redeemed")
-
-  -- Notify player
-  minetest.chat_send_player(name, minetest.colorize("#F2B632",
-    "+" .. n .. " Duglet" .. (n > 1 and "s" or "") ..
-    " added to your pouch (balance: " .. new_bal .. "). "
-    .. "Real DUGL credit queued. Use /pouch to check."))
-
-  -- Fire event to payout service
-  write_event({event="bar_crafted", player=name, bars=n, new_balance=new_bal})
-  ab_post({event="bar_crafted", player=name, bars=n})
-
-  -- Consume the bar: return empty so it does NOT go to inventory
-  return ItemStack("")
-end)
-
--- ── Ore-dig: antibot challenge-first, then credit ─────────────────────────────
+-- Security:
+--   • claimed_pos prevents double-credit if two callbacks fire for same node
+--     (Luanti is single-threaded, but belt-and-suspenders)
+--   • drop="" and on_place prevent item → re-dig farming
+--   • antibot check runs before credit (challenge_pending → hold credit)
+--   • event logged with position, so payout service can audit for duplication
 
 local claimed_pos = {}
 
-local function do_credit(name, n, event_tbl)
-  local player_obj = minetest.get_player_by_name(name)
-  if player_obj then
-    local inv = player_obj:get_inventory()
-    for _ = 1, n do inv:add_item("main", "dugaroo:nugget") end
-    minetest.chat_send_player(name, minetest.colorize("#F2B632",
-      "+" .. n .. " Duglet Nugget" .. (n > 1 and "s" or "") .. ". Craft 9 into a Bar → Duglet."))
-  end
+local function do_ore_credit(name, pos, event_tbl)
+  local new_bal = pouch_add(name, 1, "ore_dig")
+  minetest.chat_send_player(name, minetest.colorize("#F2B632",
+    "+1 Duglet. Pouch: " .. new_bal .. ". (/pouch for details)"))
+  -- Play a subtle reward sound (mcl experience orb if available)
+  minetest.sound_play("mcl_experience_orb", {pos=pos, gain=0.6, max_hear_distance=5}, true)
   write_event(event_tbl)
+  ab_post({event="ore_mined", player=name, x=pos.x, y=pos.y, z=pos.z, balance=new_bal})
 end
 
 minetest.register_on_dignode(function(pos, oldnode, digger)
@@ -262,17 +208,20 @@ minetest.register_on_dignode(function(pos, oldnode, digger)
   local name = digger:get_player_name()
   if not name or name == "" then return end
 
+  -- Idempotency: each node position credited at most once per server session
   local key = pos.x .. "," .. pos.y .. "," .. pos.z
   if claimed_pos[key] then return end
   claimed_pos[key] = true
 
-  local n = math.random(2, 4)
   local event_tbl = {
     event = "ore_mined", player = name,
-    block_x = pos.x, block_y = pos.y, block_z = pos.z, nuggets = n,
+    block_x = pos.x, block_y = pos.y, block_z = pos.z,
   }
 
-  if not http then do_credit(name, n, event_tbl); return end
+  if not http then
+    do_ore_credit(name, pos, event_tbl)
+    return
+  end
 
   http.fetch({
     url = ANTIBOT_URL .. "/check/" .. minetest.urlencode(name), timeout = 2,
@@ -288,9 +237,97 @@ minetest.register_on_dignode(function(pos, oldnode, digger)
         return
       end
     end
-    do_credit(name, n, event_tbl)
+    do_ore_credit(name, pos, event_tbl)
   end)
 end)
+
+-- ── Legacy items (kept registered so old stacks display; no longer craftable) ──
+--
+-- Players who had nuggets or bars will have them converted to Duglets on login
+-- (see register_on_joinplayer below). Items are kept registered so the stacks
+-- show their texture instead of "Unknown Item" until conversion fires.
+
+minetest.register_craftitem("dugaroo:nugget", {
+  description = "Duglet Nugget (legacy — will convert to Duglets on login)",
+  inventory_image = "dugaroo_ore_overlay.png",
+  groups = {not_in_creative_inventory = 1},
+  stack_max = 64,
+})
+
+minetest.register_craftitem("dugaroo:bar", {
+  description = "Duglet Bar (legacy — will convert to Duglets on login)",
+  inventory_image = "dugaroo_duglet.png",
+  groups = {not_in_creative_inventory = 1},
+  stack_max = 64,
+})
+
+minetest.register_craftitem("dugaroo:duglet", {
+  description = "Duglet (legacy — will convert to Duglets on login)",
+  inventory_image = "dugaroo_duglet.png",
+  groups = {not_in_creative_inventory = 1},
+  stack_max = 64,
+})
+-- No recipes registered for any of the above. No on_craft interceptor needed.
+
+-- ── Legacy conversion on login ────────────────────────────────────────────────
+--
+-- Conversion rates (old system → new):
+--   9 nuggets → 1 Duglet (original craft rate)
+--   1 bar     → 1 Duglet (bar = crafted from 9 nuggets)
+--   1 duglet  → 1 Duglet (direct legacy item)
+--   leftover nuggets (< 9) → 1 Duglet per 1 nugget, rounded up at 1 (generous)
+
+local function convert_legacy_items(player)
+  local name = player:get_player_name()
+  local inv = player:get_inventory()
+  local nuggets, bars, duglets_legacy = 0, 0, 0
+
+  -- Scan all inv lists that could hold items
+  for _, listname in ipairs({"main", "craft"}) do
+    local list = inv:get_list(listname)
+    if list then
+      for i, st in ipairs(list) do
+        local iname = st:get_name()
+        if iname == "dugaroo:nugget" then
+          nuggets = nuggets + st:get_count()
+          inv:set_stack(listname, i, ItemStack(""))
+        elseif iname == "dugaroo:bar" then
+          bars = bars + st:get_count()
+          inv:set_stack(listname, i, ItemStack(""))
+        elseif iname == "dugaroo:duglet" then
+          duglets_legacy = duglets_legacy + st:get_count()
+          inv:set_stack(listname, i, ItemStack(""))
+        end
+      end
+    end
+  end
+
+  if nuggets == 0 and bars == 0 and duglets_legacy == 0 then return end
+
+  -- Conversion: generous rounding — any partial set of nuggets rounds up to 1
+  local from_nuggets = math.floor(nuggets / 9)
+  local leftover     = nuggets % 9
+  if leftover > 0 then from_nuggets = from_nuggets + 1 end  -- round up, player earned them
+
+  local total = from_nuggets + bars + duglets_legacy
+
+  pouch_add(name, total, "legacy_conversion")
+  write_event({
+    event   = "legacy_conversion",
+    player  = name,
+    nuggets = nuggets,
+    bars    = bars,
+    duglets_legacy = duglets_legacy,
+    duglets_added  = total,
+  })
+  minetest.chat_send_player(name, minetest.colorize("#F2B632",
+    "Legacy items converted: " ..
+    (nuggets > 0 and nuggets .. " nugget" .. (nuggets~=1 and "s" or "") .. " + " or "") ..
+    (bars > 0 and bars .. " bar" .. (bars~=1 and "s" or "") .. " + " or "") ..
+    (duglets_legacy > 0 and duglets_legacy .. " Duglet item" .. (duglets_legacy~=1 and "s" or "") .. " + " or "") ..
+    "→ +" .. total .. " Duglet" .. (total~=1 and "s" or "") ..
+    " in your pouch. The game no longer uses items for Duglets."))
+end
 
 -- ── /link command ─────────────────────────────────────────────────────────────
 
@@ -330,15 +367,12 @@ minetest.register_chatcommand("pouch", {
 })
 
 -- ── /town command ─────────────────────────────────────────────────────────────
---
--- Teleports the player to the community hub. Admin sets the position in
--- minetest.conf: dugaroo_town_pos = X,Y,Z  (default: 0,8,0)
 
 local function parse_town_pos()
   local s = minetest.settings:get("dugaroo_town_pos") or "0,8,0"
   local x, y, z = s:match("^(-?%d+),(-?%d+),(-?%d+)$")
   if x then return {x=tonumber(x), y=tonumber(y), z=tonumber(z)} end
-  return {x=0, y=8, z=0}  -- fallback
+  return {x=0, y=8, z=0}
 end
 
 minetest.register_chatcommand("town", {
@@ -346,82 +380,45 @@ minetest.register_chatcommand("town", {
   func = function(name)
     local player = minetest.get_player_by_name(name)
     if not player then return false, "Player not found." end
-    local pos = parse_town_pos()
-    player:set_pos(pos)
+    player:set_pos(parse_town_pos())
     return true, minetest.colorize("#F2B632",
-      "Welcome to town! Visit the barter stations to trade Duglets with other players.")
+      "Welcome to town! Use /pay <player> <amount> to trade Duglets with other players.")
   end,
 })
 
--- ── Safe Duglet transfer: /pay + /pay_accept ──────────────────────────────────
---
--- Design (Andrew's rules):
---   • No direct /give between players. All transfers require the recipient to
---     explicitly confirm (/pay_accept) within 90 seconds.
---   • Both sides of the trade are logged (pouch_deduct from sender,
---     pouch_add to recipient) with matching nonces so payout service never
---     double-counts.
---   • Rate limit: 1 outgoing /pay per 10 s per player (anti-spam).
---   • Anti-dupe: each pending request has a nonce; executing checks the nonce
---     is still the same live request (prevents replays).
---   • Minimum 1 Duglet, maximum 10000 per transfer (adjustable).
---
--- Usage:
---   Sender:    /pay <player> <amount>
---   Recipient: /pay_accept <player>  (or /pay_cancel to decline)
---   Sender:    /pay_cancel  (cancel before recipient accepts)
+-- ── Safe Duglet transfer: /pay + /pay_accept + /pay_cancel ───────────────────
 
-local PAY_TIMEOUT  = 90   -- seconds until a pending /pay expires
-local PAY_COOLDOWN = 10   -- seconds between /pay commands per player
+local PAY_TIMEOUT  = 90
+local PAY_COOLDOWN = 10
 local PAY_MAX      = 10000
 
-local pay_pending  = {}   -- sender_name → {target, amount, nonce, ts}
-local pay_cooldown = {}   -- sender_name → last_pay_ts
+local pay_pending  = {}
+local pay_cooldown = {}
 
 minetest.register_chatcommand("pay", {
   description = "Propose a Duglet transfer: /pay <player> <amount>",
   params      = "<player> <amount>",
   func = function(sender, param)
     local target, amt_s = param:match("^(%S+)%s+(%d+)$")
-    if not target or not amt_s then
-      return false, "Usage: /pay <player> <amount>"
-    end
+    if not target or not amt_s then return false, "Usage: /pay <player> <amount>" end
     local amount = tonumber(amt_s)
-    if not amount or amount < 1 then
-      return false, "Amount must be a positive whole number."
-    end
-    if amount > PAY_MAX then
-      return false, "Maximum single transfer is " .. PAY_MAX .. " Duglets."
-    end
-    if target == sender then
-      return false, "You can't pay yourself."
-    end
-    if not minetest.get_player_by_name(target) then
-      return false, "Player '" .. target .. "' is not online."
-    end
+    if not amount or amount < 1 then return false, "Amount must be a positive whole number." end
+    if amount > PAY_MAX then return false, "Maximum single transfer is " .. PAY_MAX .. " Duglets." end
+    if target == sender then return false, "You can't pay yourself." end
+    if not minetest.get_player_by_name(target) then return false, "Player '" .. target .. "' is not online." end
 
-    -- Rate limit
     local now = os.time()
     if pay_cooldown[sender] and (now - pay_cooldown[sender]) < PAY_COOLDOWN then
-      local wait = PAY_COOLDOWN - (now - pay_cooldown[sender])
-      return false, "Please wait " .. wait .. "s before sending another /pay."
+      return false, "Please wait " .. (PAY_COOLDOWN - (now - pay_cooldown[sender])) .. "s before sending another /pay."
     end
 
-    -- Balance check (don't deduct yet — deduct only on accept)
     local bal = pouch_get(sender)
-    if bal < amount then
-      return false, "Insufficient Duglets. Your pouch: " .. bal .. "."
-    end
+    if bal < amount then return false, "Insufficient Duglets. Your pouch: " .. bal .. "." end
 
-    -- Cancel any existing outgoing request
-    pay_pending[sender] = nil
-
-    -- Create new pending request
     local nonce = uuid()
     pay_pending[sender] = {target=target, amount=amount, nonce=nonce, ts=now}
     pay_cooldown[sender] = now
 
-    -- Notify recipient
     minetest.chat_send_player(target, minetest.colorize("#F2B632",
       sender .. " wants to send you " .. amount ..
       " Duglet" .. (amount ~= 1 and "s" or "") ..
@@ -429,8 +426,7 @@ minetest.register_chatcommand("pay", {
 
     return true, minetest.colorize("#F2B632",
       "Pay request sent to " .. target .. " for " .. amount ..
-      " Duglet" .. (amount ~= 1 and "s" or "") ..
-      ". Waiting for their confirmation. /pay_cancel to withdraw.")
+      " Duglet" .. (amount ~= 1 and "s" or "") .. ". Waiting for confirmation. /pay_cancel to withdraw.")
   end,
 })
 
@@ -439,26 +435,18 @@ minetest.register_chatcommand("pay_accept", {
   params      = "<player>",
   func = function(recipient, param)
     local sender = param:match("^%s*(%S+)%s*$")
-    if not sender or sender == "" then
-      return false, "Usage: /pay_accept <player>"
-    end
+    if not sender or sender == "" then return false, "Usage: /pay_accept <player>" end
 
     local req = pay_pending[sender]
-    if not req then
-      return false, "No pending transfer from '" .. sender .. "'."
-    end
-    if req.target ~= recipient then
-      return false, "That transfer is not addressed to you."
-    end
+    if not req then return false, "No pending transfer from '" .. sender .. "'." end
+    if req.target ~= recipient then return false, "That transfer is not addressed to you." end
 
-    -- Check expiry
     local now = os.time()
     if (now - req.ts) > PAY_TIMEOUT then
       pay_pending[sender] = nil
       return false, "That transfer has expired (over 90s old)."
     end
 
-    -- Atomic transfer: deduct from sender, add to recipient
     -- Re-verify sender balance at execution time (anti-dupe)
     local sender_bal = pouch_get(sender)
     if sender_bal < req.amount then
@@ -466,7 +454,7 @@ minetest.register_chatcommand("pay_accept", {
       return false, "Transfer failed: " .. sender .. " no longer has enough Duglets."
     end
 
-    -- Consume the pending request FIRST (prevent double-accept)
+    -- Consume pending FIRST (prevents double-accept)
     local amount = req.amount
     local nonce  = req.nonce
     pay_pending[sender] = nil
@@ -474,77 +462,54 @@ minetest.register_chatcommand("pay_accept", {
     pouch_deduct(sender,    amount, "pay_sent nonce=" .. nonce)
     pouch_add(recipient, amount, "pay_received nonce=" .. nonce)
 
-    -- Log
-    write_event({
-      event="duglet_transfer", from=sender, to=recipient,
-      amount=amount, nonce=nonce,
-    })
+    write_event({event="duglet_transfer", from=sender, to=recipient, amount=amount, nonce=nonce})
 
-    -- Notify both parties
-    local s_bal = pouch_get(sender)
-    local r_bal = pouch_get(recipient)
     minetest.chat_send_player(sender, minetest.colorize("#F2B632",
-      recipient .. " accepted your transfer of " .. amount ..
+      recipient .. " accepted. You sent " .. amount ..
       " Duglet" .. (amount ~= 1 and "s" or "") ..
-      ". Your new balance: " .. s_bal .. "."))
+      ". Your new balance: " .. pouch_get(sender) .. "."))
     return true, minetest.colorize("#F2B632",
       "You received " .. amount .. " Duglet" .. (amount ~= 1 and "s" or "") ..
-      " from " .. sender .. ". Your new balance: " .. r_bal .. ".")
+      " from " .. sender .. ". Your new balance: " .. pouch_get(recipient) .. ".")
   end,
 })
 
 minetest.register_chatcommand("pay_cancel", {
-  description = "Cancel your outgoing /pay request (or decline an incoming one)",
+  description = "Cancel your outgoing /pay, or decline: /pay_cancel [sender_name]",
   func = function(name, param)
-    -- Cancel as sender
     if pay_pending[name] then
       local req = pay_pending[name]
       pay_pending[name] = nil
-      minetest.chat_send_player(req.target, minetest.colorize("#AAAAAA",
-        name .. " cancelled their Duglet transfer to you."))
+      if minetest.get_player_by_name(req.target) then
+        minetest.chat_send_player(req.target, minetest.colorize("#AAAAAA",
+          name .. " cancelled their Duglet transfer to you."))
+      end
       return true, "Pay request cancelled."
     end
-    -- Cancel as recipient (decline an incoming offer)
     local sender = param:match("^%s*(%S+)%s*$")
     if sender and pay_pending[sender] and pay_pending[sender].target == name then
       pay_pending[sender] = nil
-      minetest.chat_send_player(sender, minetest.colorize("#AAAAAA",
-        name .. " declined your Duglet transfer."))
+      if minetest.get_player_by_name(sender) then
+        minetest.chat_send_player(sender, minetest.colorize("#AAAAAA",
+          name .. " declined your Duglet transfer."))
+      end
       return true, "Transfer declined."
     end
-    return false, "No pending transfer to cancel. If declining an offer: /pay_cancel <sender_name>"
+    return false, "No pending transfer to cancel. If declining: /pay_cancel <sender_name>"
   end,
 })
-
--- Clean up expired pending transfers periodically (every 60s)
-local pay_cleanup_t = 0
-minetest.register_globalstep(function(dtime)
-  pay_cleanup_t = pay_cleanup_t + dtime
-  if pay_cleanup_t < 60 then return end
-  pay_cleanup_t = 0
-  local now = os.time()
-  for sender, req in pairs(pay_pending) do
-    if (now - req.ts) > PAY_TIMEOUT then
-      pay_pending[sender] = nil
-      -- Notify sender if still online
-      minetest.chat_send_player(sender, minetest.colorize("#AAAAAA",
-        "Your pay request to " .. req.target .. " expired (not accepted within 90s)."))
-    end
-  end
-end)
 
 -- ── Welcome screen ────────────────────────────────────────────────────────────
 
 local function welcome(name)
   local msg = "Welcome to Dugaroo, " .. name .. "!\n\n"
-    .. "Dig the outback. Keep what you find.\n"
-    .. "Find Duglet ore underground — mine it for Duglet Nuggets.\n"
-    .. "Craft 9 Nuggets in a 3x3 grid to make a Duglet Bar.\n"
-    .. "Bars are auto-redeemed: 1 bar = 1 Duglet in your secure pouch.\n"
-    .. "Your pouch never drops when you die.\n\n"
-    .. "Press I to open inventory. /pouch to check balance.\n"
-    .. "/town to visit the hub. /pay <player> <amount> to trade.\n"
-    .. "Use /link <address> to register your DUGL payout address."
+    .. "Dig the outback. Keep what you find.\n\n"
+    .. "Find Duglet ore underground — each ore adds\n"
+    .. "1 Duglet directly to your secure pouch.\n"
+    .. "Rare veins hold more.\n\n"
+    .. "Press I for inventory. /pouch to check balance.\n"
+    .. "/town for the hub. /pay <player> <n> to trade.\n"
+    .. "/link <address> to register your DUGL payout."
   local fs = "formspec_version[4]size[10,12]no_prepend[]bgcolor[#00000080;true]"
     .. "box[0,0;10,12;#2B1A12FF]"
     .. "image[2.5,0.2;5,5;dugaroo_logo.png]"
@@ -555,21 +520,14 @@ local function welcome(name)
   minetest.show_formspec(name, "dugaroo:welcome", fs)
 end
 
--- ── Pouch HUD ─────────────────────────────────────────────────────────────────
+-- ── Pouch HUD (shows Duglet balance) ─────────────────────────────────────────
 
 local huds = {}
 
-local function pouch_hud_text(name, player)
-  local nuggets = 0
-  for _, st in ipairs(player:get_inventory():get_list("main") or {}) do
-    if st:get_name() == "dugaroo:nugget" then nuggets = nuggets + st:get_count() end
-  end
+local function pouch_hud_text(name)
   local bal = pouch_get(name)
-  local parts = {}
-  if nuggets > 0 then parts[#parts+1] = nuggets .. " Nugget" .. (nuggets ~= 1 and "s" or "") end
-  if bal    > 0 then parts[#parts+1] = bal .. " Duglet" .. (bal ~= 1 and "s" or "") end
-  if #parts == 0 then return "Pouch: empty" end
-  return "Pouch: " .. table.concat(parts, " | ")
+  if bal == 0 then return "Pouch: empty — dig Duglet ore" end
+  return "Pouch: " .. bal .. " Duglet" .. (bal ~= 1 and "s" or "")
 end
 
 -- ── AFK tracking ──────────────────────────────────────────────────────────────
@@ -607,7 +565,7 @@ local ADMIN_PRIVS = {
   interact=true, shout=true, give=true, teleport=true, settime=true,
   fly=true, fast=true, noclip=true, debug=true, ban=true, kick=true,
   server=true, privs=true,
-  -- creative intentionally excluded: granting it switches VoxeLibre to creative inventory
+  -- creative intentionally excluded
 }
 
 -- ── Starter kit ───────────────────────────────────────────────────────────────
@@ -631,12 +589,15 @@ minetest.register_on_newplayer(function(player) give_starter_kit(player) end)
 minetest.register_on_joinplayer(function(player, last_login)
   local name = player:get_player_name()
 
+  -- Convert any legacy nuggets/bars in inventory
+  convert_legacy_items(player)
+
   huds[name] = player:hud_add({
     hud_elem_type = "text", type = "text",
     position  = {x=1, y=0},
     offset    = {x=-20, y=40},
     alignment = {x=-1, y=1},
-    text      = "Pouch: empty",
+    text      = pouch_hud_text(name),
     number    = 0xF2B632,
     scale     = {x=100, y=20},
   })
@@ -646,13 +607,13 @@ minetest.register_on_joinplayer(function(player, last_login)
   end)
 
   minetest.chat_send_player(name, minetest.colorize("#F2B632",
-    "Dugaroo. Mine Duglet ore → craft 9 Nuggets → Bar → Duglet in your pouch. "
+    "Dugaroo. Find Duglet ore → 1 Duglet per ore, straight to your pouch. "
     .. "Press I for inventory. /pouch /town /pay"))
 
   if DUGAROO_ADMINS[name] then
     minetest.set_player_privs(name, ADMIN_PRIVS)
     minetest.chat_send_player(name, minetest.colorize("#F2B632",
-      "Admin on. /duglet_test /lucky_strike /pouch_admin"))
+      "Admin on. /dig_test /lucky_strike /pouch_admin"))
   end
 
   local info = minetest.get_player_information(name) or {}
@@ -672,21 +633,35 @@ minetest.register_on_leaveplayer(function(player)
   afk_state[name] = nil
 end)
 
--- ── Global step: HUD + antibot telemetry ─────────────────────────────────────
+-- ── Global step: HUD + antibot telemetry + pay expiry ────────────────────────
 
-local hud_t = 0
-local ab_t  = 0
+local hud_t      = 0
+local ab_t       = 0
+local pay_cleanup_t = 0
 
 minetest.register_globalstep(function(dtime)
-  hud_t = hud_t + dtime
-  ab_t  = ab_t  + dtime
+  hud_t       = hud_t       + dtime
+  ab_t        = ab_t        + dtime
+  pay_cleanup_t = pay_cleanup_t + dtime
 
   local do_hud = hud_t >= 2
   local do_ab  = ab_t  >= 8
+  local do_pay = pay_cleanup_t >= 60
 
-  if not (do_hud or do_ab) then return end
+  if not (do_hud or do_ab or do_pay) then return end
   if do_hud then hud_t = 0 end
   if do_ab  then ab_t  = 0 end
+  if do_pay then
+    pay_cleanup_t = 0
+    local now = os.time()
+    for sender, req in pairs(pay_pending) do
+      if (now - req.ts) > PAY_TIMEOUT then
+        pay_pending[sender] = nil
+        minetest.chat_send_player(sender, minetest.colorize("#AAAAAA",
+          "Your pay request to " .. req.target .. " expired (not accepted within 90s)."))
+      end
+    end
+  end
 
   local now = os.time()
   for _, player in ipairs(minetest.get_connected_players()) do
@@ -694,9 +669,7 @@ minetest.register_globalstep(function(dtime)
 
     if do_hud then
       local id = huds[name]
-      if id then
-        player:hud_change(id, "text", pouch_hud_text(name, player))
-      end
+      if id then player:hud_change(id, "text", pouch_hud_text(name)) end
     end
 
     if do_ab then
@@ -708,28 +681,28 @@ minetest.register_globalstep(function(dtime)
       end
     end
   end
-
-  -- Pay expiry cleanup runs in its own counter above
 end)
 
 -- ── Admin commands ────────────────────────────────────────────────────────────
 
-minetest.register_chatcommand("duglet_test", {
-  description = "Give yourself test Duglet items (admin)",
-  privs = {give = true},
+minetest.register_chatcommand("dig_test", {
+  description = "Place Duglet ore at your feet for testing (admin)",
+  privs = {server = true},
   func = function(name)
-    local p = minetest.get_player_by_name(name); if not p then return false end
-    local inv = p:get_inventory()
-    inv:add_item("main", "dugaroo:duglet_ore 9")
-    inv:add_item("main", "dugaroo:nugget 27")
-    -- Also add some Duglets directly to pouch for testing /pay
-    local new_bal = pouch_add(name, 10, "admin_test")
-    return true, "Gave 9 ore, 27 nuggets. Added 10 Duglets to pouch (balance: "..new_bal..")."
+    local p = minetest.get_player_by_name(name)
+    if not p then return false end
+    local pos = p:get_pos()
+    -- Place 3 ore blocks just below the player
+    for dy = -1, -3, -1 do
+      local np = {x=math.floor(pos.x), y=math.floor(pos.y+dy), z=math.floor(pos.z)}
+      minetest.set_node(np, {name="dugaroo:duglet_ore"})
+    end
+    return true, "Placed 3 Duglet ore blocks below you. Dig them to test +1 Duglet each."
   end,
 })
 
 minetest.register_chatcommand("pouch_admin", {
-  description = "Admin: check or set a player's pouch balance. /pouch_admin <player> [set <n>]",
+  description = "Admin: check or set a player's pouch balance",
   privs = {server = true},
   func = function(caller, param)
     local target, op, val = param:match("^(%S+)%s+(%S+)%s+(%d+)$")
@@ -790,4 +763,4 @@ minetest.register_chatcommand("lucky_strike", {
   end,
 })
 
-minetest.log("action", "[dugaroo] mod loaded (G7: server-side pouch + /pay + /town)")
+minetest.log("action", "[dugaroo] mod loaded (G8: 1 ore = 1 Duglet, no items)")
