@@ -48,7 +48,8 @@ jobs:
       - name: Start headless server (30s), check mod loads
         run: |
           LOG="$RUNNER_TEMP/server.log"
-          # --loglevel is not supported in older Ubuntu packages; capture stdout+stderr instead
+          # System install writes to /var/log/luanti by default; make it writable
+          sudo mkdir -p /var/log/luanti && sudo chmod 777 /var/log/luanti
           timeout 30s "$SERVER" \
             --world "$GAMEPATH/worlds/testworld" \
             --gameid dugaroo \
