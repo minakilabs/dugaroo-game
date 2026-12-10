@@ -32,26 +32,19 @@ jobs:
           echo "SERVER=$SERVER" >> "$GITHUB_ENV"
           "$SERVER" --version
 
-      - name: Create world for test
+      - name: Create test world
         run: |
           GAMEPATH="$RUNNER_TEMP/mt-test"
           mkdir -p "$GAMEPATH/games" "$GAMEPATH/worlds/testworld"
-          # Symlink checkout as the dugaroo game
-          ln -s "${{ github.workspace }}" "$GAMEPATH/games/dugaroo"
-          cat > "$GAMEPATH/worlds/testworld/world.mt" <<'CONF'
-gameid = dugaroo
-backend = sqlite3
-player_backend = sqlite3
-auth_backend = sqlite3
-CONF
+          ln -s "$GITHUB_WORKSPACE" "$GAMEPATH/games/dugaroo"
+          printf 'gameid = dugaroo\nbackend = sqlite3\nplayer_backend = sqlite3\nauth_backend = sqlite3\n' \
+            > "$GAMEPATH/worlds/testworld/world.mt"
           echo "GAMEPATH=$GAMEPATH" >> "$GITHUB_ENV"
 
-      - name: Start headless server (30s), check mod loads
+      - name: Start headless server (30s) and check mod loads
         run: |
           LOG="$RUNNER_TEMP/server.log"
-          # System install writes to /var/log/luanti by default; make it writable
           sudo mkdir -p /var/log/luanti && sudo chmod 777 /var/log/luanti
-          # LUANTI_GAME_PATH / MINETEST_GAME_PATH tells the server where to find games
           LUANTI_GAME_PATH="$GAMEPATH/games" \
           MINETEST_GAME_PATH="$GAMEPATH/games" \
           timeout 30s "$SERVER" \
@@ -62,26 +55,20 @@ CONF
           echo "--- server log ---"
           cat "$LOG" || true
 
-          # Fail only on Lua runtime errors inside the dugaroo mod (not "game not found")
-          if grep -qiE "LuaError.*dugaroo|\[dugaroo\].*error|Stack traceback" "$LOG" 2>/dev/null; then
+          if grep -qiE 'LuaError.*dugaroo|\[dugaroo\].*error|Stack traceback' "$LOG" 2>/dev/null; then
             echo "FAIL: Lua errors detected in dugaroo mod"
             exit 1
           fi
-          # Also fail if the game itself wasn't found
-          if grep -qiE 'Game "dugaroo" not found|invalid gamespec' "$LOG" 2>/dev/null; then
-            echo "FAIL: game 'dugaroo' not found — check game path setup"
+          if grep -qiE 'Game .dugaroo. not found|invalid gamespec' "$LOG" 2>/dev/null; then
+            echo "FAIL: game dugaroo not found - check LUANTI_GAME_PATH"
             exit 1
           fi
-
-          # Confirm dugaroo mod was referenced
-          if grep -qiE "\[dugaroo\]|loading.*dugaroo|dugaroo.*loaded" "$LOG" 2>/dev/null; then
+          if grep -qiE '\[dugaroo\]|loading.*dugaroo|dugaroo.*loaded' "$LOG" 2>/dev/null; then
             echo "PASS: dugaroo mod loaded successfully"
           else
-            echo "WARN: dugaroo not explicitly logged (acceptable if server timed out before full init)"
+            echo "WARN: dugaroo not explicitly in log (may be normal if server hit timeout)"
           fi
-
-          # Confirm server reached listening state
-          if grep -qiE "listening|gameid.*dugaroo" "$LOG" 2>/dev/null; then
+          if grep -qiE 'listening|gameid.*dugaroo' "$LOG" 2>/dev/null; then
             echo "PASS: server started with gameid=dugaroo"
           else
             echo "WARN: server may not have reached listening state within timeout"
