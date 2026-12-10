@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ['**']
+    branches: ["**"]
   pull_request:
 
 jobs:
@@ -16,40 +16,64 @@ jobs:
 
       - name: Install Luanti server
         run: |
-          sudo add-apt-repository -y ppa:minetestdevs/stable || true
+          sudo add-apt-repository -y ppa:minetestdevs/stable 2>/dev/null || true
           sudo apt-get update -qq
-          # Try PPA, fall back to universe
-          sudo apt-get install -y luanti-server 2>/dev/null ||           sudo apt-get install -y minetest-server 2>/dev/null ||           (sudo apt-get install -y snapd && sudo snap install luanti)
+          sudo apt-get install -y luanti-server 2>/dev/null \
+            || sudo apt-get install -y minetest-server 2>/dev/null \
+            || { echo "ERROR: could not install luanti-server or minetest-server"; exit 1; }
 
       - name: Detect server binary
         run: |
-          SERVER=
-          echo "SERVER=$SERVER" >> $GITHUB_ENV
-          $SERVER --version
-
-      - name: Create minimal world config
-        run: |
-          mkdir -p /tmp/dugaroo-test/.minetest/games
-          ln -s ${{ github.workspace }} /tmp/dugaroo-test/.minetest/games/dugaroo
-          mkdir -p /tmp/dugaroo-test/.minetest/worlds/testworld
-          cat > /tmp/dugaroo-test/.minetest/worlds/testworld/world.mt << 'CONF'
-          gameid = dugaroo
-          backend = sqlite3
-          CONF
-
-      - name: Start server (20s timeout, check mod loads)
-        run: |
-          timeout 20s $SERVER             --world /tmp/dugaroo-test/.minetest/worlds/testworld             --gameid dugaroo             --config /dev/null             --info 2>&1 | tee /tmp/server.log || true
-          echo '--- Server log tail ---'
-          tail -40 /tmp/server.log
-          # Fail if mod threw a Lua error at startup
-          if grep -qi 'ERROR.*dugaroo\|dugaroo.*error\|Stack traceback' /tmp/server.log; then
-            echo 'FAIL: dugaroo mod errors detected'
+          SERVER=$(which luantiserver 2>/dev/null || which minetest 2>/dev/null || echo "")
+          if [ -z "$SERVER" ]; then
+            echo "ERROR: no server binary found"
             exit 1
           fi
-          # Confirm mod loaded
-          if grep -qi 'Loading mod.*dugaroo\|mod.*dugaroo.*loaded\|dugaroo' /tmp/server.log; then
-            echo 'PASS: dugaroo mod referenced in log'
+          echo "SERVER=$SERVER" >> "$GITHUB_ENV"
+          "$SERVER" --version
+
+      - name: Create world for test
+        run: |
+          GAMEPATH="$RUNNER_TEMP/mt-test"
+          mkdir -p "$GAMEPATH/games" "$GAMEPATH/worlds/testworld"
+          ln -s "${{ github.workspace }}" "$GAMEPATH/games/dugaroo"
+          cat > "$GAMEPATH/worlds/testworld/world.mt" <<'CONF'
+          gameid = dugaroo
+          backend = sqlite3
+          player_backend = sqlite3
+          auth_backend = sqlite3
+          CONF
+          echo "GAMEPATH=$GAMEPATH" >> "$GITHUB_ENV"
+
+      - name: Start headless server (30s), check mod loads
+        run: |
+          LOG="$RUNNER_TEMP/server.log"
+          timeout 30s "$SERVER" \
+            --world "$GAMEPATH/worlds/testworld" \
+            --gameid dugaroo \
+            --config /dev/null \
+            --logfile "$LOG" \
+            --loglevel action 2>&1 | tee "$LOG" || true
+
+          echo "--- server log ---"
+          cat "$LOG" 2>/dev/null || tail -40 "$LOG" || true
+
+          # Fail on Lua errors in dugaroo mod
+          if grep -qiE "ERROR.*dugaroo|dugaroo.*error|Stack traceback" "$LOG" 2>/dev/null; then
+            echo "FAIL: Lua errors detected in dugaroo mod"
+            exit 1
+          fi
+
+          # Confirm dugaroo mod was referenced
+          if grep -qiE "\[dugaroo\]|loading.*dugaroo|dugaroo.*loaded" "$LOG" 2>/dev/null; then
+            echo "PASS: dugaroo mod loaded successfully"
           else
-            echo 'WARN: dugaroo not mentioned in log (may be normal if server exited before full init)'
+            echo "WARN: dugaroo not explicitly logged (acceptable if server timed out before full init)"
+          fi
+
+          # Confirm server reached listening state
+          if grep -qiE "listening|gameid.*dugaroo" "$LOG" 2>/dev/null; then
+            echo "PASS: server started with gameid=dugaroo"
+          else
+            echo "WARN: server may not have reached listening state within timeout"
           fi
