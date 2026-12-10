@@ -9,51 +9,41 @@ jobs:
   headless-server:
     name: Headless server + mod load check
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Luanti server
-        run: |
-          sudo add-apt-repository -y ppa:minetestdevs/stable 2>/dev/null || true
-          sudo apt-get update -qq
-          sudo apt-get install -y luanti-server 2>/dev/null \
-            || sudo apt-get install -y minetest-server 2>/dev/null \
-            || { echo "ERROR: could not install luanti-server or minetest-server"; exit 1; }
-
-      - name: Detect server binary
-        run: |
-          SERVER=$(which luantiserver 2>/dev/null || which minetest 2>/dev/null || echo "")
-          if [ -z "$SERVER" ]; then
-            echo "ERROR: no server binary found"
-            exit 1
-          fi
-          echo "SERVER=$SERVER" >> "$GITHUB_ENV"
-          "$SERVER" --version
-
-      - name: Create test world
+      - name: Set up test world
         run: |
           GAMEPATH="$RUNNER_TEMP/mt-test"
           mkdir -p "$GAMEPATH/games" "$GAMEPATH/worlds/testworld"
+          # Symlink checkout as the dugaroo game
           ln -s "$GITHUB_WORKSPACE" "$GAMEPATH/games/dugaroo"
           printf 'gameid = dugaroo\nbackend = sqlite3\nplayer_backend = sqlite3\nauth_backend = sqlite3\n' \
             > "$GAMEPATH/worlds/testworld/world.mt"
-          # Minimal config: disable HTTP API (CivetServer) and use a free port
-          printf 'enable_http_api_server = false\nremote_port = 0\nport = 30999\n' \
-            > "$GAMEPATH/dugaroo-ci.conf"
+          # Server config: announce off, one player max, no HTTP API
+          printf 'server_announce = false\nmax_users = 1\nport = 30999\nenable_http_api_server = false\n' \
+            > "$GAMEPATH/minetest.conf"
           echo "GAMEPATH=$GAMEPATH" >> "$GITHUB_ENV"
 
-      - name: Start headless server (30s) and check mod loads
+      - name: Pull luanti image
+        run: docker pull lscr.io/linuxserver/luanti:latest
+
+      - name: Start headless server (40s) and check mod loads
         run: |
           LOG="$RUNNER_TEMP/server.log"
-          sudo mkdir -p /var/log/luanti && sudo chmod 777 /var/log/luanti
-          LUANTI_GAME_PATH="$GAMEPATH/games" \
-          MINETEST_GAME_PATH="$GAMEPATH/games" \
-          timeout 30s "$SERVER" \
-            --world "$GAMEPATH/worlds/testworld" \
-            --gameid dugaroo \
-            --config "$GAMEPATH/dugaroo-ci.conf" 2>&1 | tee "$LOG" || true
+          docker run --rm \
+            -e PUID=$(id -u) -e PGID=$(id -g) \
+            -e CLI_ARGS="--gameid dugaroo --worldname testworld --port 30999 --config /config/.minetest/minetest.conf" \
+            -v "$GAMEPATH:/config/.minetest" \
+            lscr.io/linuxserver/luanti:latest 2>&1 &
+          CONTAINER_PID=$!
+
+          sleep 40
+          docker logs $(docker ps -q --filter ancestor=lscr.io/linuxserver/luanti:latest 2>/dev/null | head -1) 2>&1 | tee "$LOG" || true
+          docker stop $(docker ps -q --filter ancestor=lscr.io/linuxserver/luanti:latest 2>/dev/null | head -1) 2>/dev/null || true
+          wait $CONTAINER_PID 2>/dev/null || true
 
           echo "--- server log ---"
           cat "$LOG" || true
@@ -63,16 +53,16 @@ jobs:
             exit 1
           fi
           if grep -qiE 'Game .dugaroo. not found|invalid gamespec' "$LOG" 2>/dev/null; then
-            echo "FAIL: game dugaroo not found - check LUANTI_GAME_PATH"
+            echo "FAIL: game dugaroo not found"
             exit 1
           fi
-          if grep -qiE '\[dugaroo\]|loading.*dugaroo|dugaroo.*loaded' "$LOG" 2>/dev/null; then
-            echo "PASS: dugaroo mod loaded successfully"
+          if grep -qiE '\[dugaroo\]|dugaroo.*loaded' "$LOG" 2>/dev/null; then
+            echo "PASS: dugaroo mod loaded"
           else
-            echo "WARN: dugaroo not explicitly in log (may be normal if server hit timeout)"
+            echo "WARN: dugaroo not in log within 40s"
           fi
-          if grep -qiE 'listening|gameid.*dugaroo' "$LOG" 2>/dev/null; then
-            echo "PASS: server started with gameid=dugaroo"
+          if grep -qiE 'gameid.*dugaroo.*listening|listening.*30999|Server for gameid' "$LOG" 2>/dev/null; then
+            echo "PASS: server listening"
           else
-            echo "WARN: server may not have reached listening state within timeout"
+            echo "WARN: server listening line not found in log"
           fi
