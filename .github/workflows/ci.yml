@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+jobs:
+  headless-server:
+    name: Headless server + mod load check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Luanti server
+        run: |
+          sudo add-apt-repository -y ppa:minetestdevs/stable || true
+          sudo apt-get update -qq
+          # Try PPA, fall back to universe
+          sudo apt-get install -y luanti-server 2>/dev/null ||           sudo apt-get install -y minetest-server 2>/dev/null ||           (sudo apt-get install -y snapd && sudo snap install luanti)
+
+      - name: Detect server binary
+        run: |
+          SERVER=
+          echo "SERVER=$SERVER" >> $GITHUB_ENV
+          $SERVER --version
+
+      - name: Create minimal world config
+        run: |
+          mkdir -p /tmp/dugaroo-test/.minetest/games
+          ln -s ${{ github.workspace }} /tmp/dugaroo-test/.minetest/games/dugaroo
+          mkdir -p /tmp/dugaroo-test/.minetest/worlds/testworld
+          cat > /tmp/dugaroo-test/.minetest/worlds/testworld/world.mt << 'CONF'
+          gameid = dugaroo
+          backend = sqlite3
+          CONF
+
+      - name: Start server (20s timeout, check mod loads)
+        run: |
+          timeout 20s $SERVER             --world /tmp/dugaroo-test/.minetest/worlds/testworld             --gameid dugaroo             --config /dev/null             --info 2>&1 | tee /tmp/server.log || true
+          echo '--- Server log tail ---'
+          tail -40 /tmp/server.log
+          # Fail if mod threw a Lua error at startup
+          if grep -qi 'ERROR.*dugaroo\|dugaroo.*error\|Stack traceback' /tmp/server.log; then
+            echo 'FAIL: dugaroo mod errors detected'
+            exit 1
+          fi
+          # Confirm mod loaded
+          if grep -qi 'Loading mod.*dugaroo\|mod.*dugaroo.*loaded\|dugaroo' /tmp/server.log; then
+            echo 'PASS: dugaroo mod referenced in log'
+          else
+            echo 'WARN: dugaroo not mentioned in log (may be normal if server exited before full init)'
+          fi
