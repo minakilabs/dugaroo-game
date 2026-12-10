@@ -19,7 +19,8 @@ jobs:
           GAMEPATH="$RUNNER_TEMP/mt-test"
           mkdir -p "$GAMEPATH/games" "$GAMEPATH/worlds/testworld"
           # Symlink checkout as the dugaroo game
-          ln -s "$GITHUB_WORKSPACE" "$GAMEPATH/games/dugaroo"
+          # Copy (not symlink) so Docker bind-mount sees the game files
+          cp -r "$GITHUB_WORKSPACE" "$GAMEPATH/games/dugaroo"
           printf 'gameid = dugaroo\nbackend = sqlite3\nplayer_backend = sqlite3\nauth_backend = sqlite3\n' \
             > "$GAMEPATH/worlds/testworld/world.mt"
           # Server config: announce off, one player max, no HTTP API
