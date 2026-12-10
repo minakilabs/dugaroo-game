@@ -388,12 +388,14 @@ minetest.register_chatcommand("town", {
 
 -- ── Safe Duglet transfer: /pay + /pay_accept + /pay_cancel ───────────────────
 
-local PAY_TIMEOUT  = 90
-local PAY_COOLDOWN = 10
-local PAY_MAX      = 10000
+local PAY_TIMEOUT      = 90
+local PAY_COOLDOWN     = 10
+local PAY_MAX          = 10000
+local PAY_RECV_CAP     = 5    -- max pending requests a single player can receive (G7-F2)
 
-local pay_pending  = {}
-local pay_cooldown = {}
+local pay_pending      = {}   -- sender → {target, amount, nonce, ts}
+local pay_cooldown     = {}   -- sender → last_send_ts
+local pay_recv_count   = {}   -- target → count of pending requests addressed to them
 
 minetest.register_chatcommand("pay", {
   description = "Propose a Duglet transfer: /pay <player> <amount>",
@@ -415,9 +417,23 @@ minetest.register_chatcommand("pay", {
     local bal = pouch_get(sender)
     if bal < amount then return false, "Insufficient Duglets. Your pouch: " .. bal .. "." end
 
+    -- Per-recipient cap: prevent multi-sender grief spam (G7-F2)
+    local recv_count = pay_recv_count[target] or 0
+    if recv_count >= PAY_RECV_CAP then
+      return false, target .. " already has too many pending requests. Try again later."
+    end
+
+    -- Cancel any existing outgoing request from this sender first
+    if pay_pending[sender] then
+      local old = pay_pending[sender]
+      pay_recv_count[old.target] = math.max(0, (pay_recv_count[old.target] or 1) - 1)
+      pay_pending[sender] = nil
+    end
+
     local nonce = uuid()
     pay_pending[sender] = {target=target, amount=amount, nonce=nonce, ts=now}
     pay_cooldown[sender] = now
+    pay_recv_count[target] = recv_count + 1
 
     minetest.chat_send_player(target, minetest.colorize("#F2B632",
       sender .. " wants to send you " .. amount ..
@@ -458,6 +474,7 @@ minetest.register_chatcommand("pay_accept", {
     local amount = req.amount
     local nonce  = req.nonce
     pay_pending[sender] = nil
+    pay_recv_count[recipient] = math.max(0, (pay_recv_count[recipient] or 1) - 1)
 
     pouch_deduct(sender,    amount, "pay_sent nonce=" .. nonce)
     pouch_add(recipient, amount, "pay_received nonce=" .. nonce)
@@ -480,6 +497,7 @@ minetest.register_chatcommand("pay_cancel", {
     if pay_pending[name] then
       local req = pay_pending[name]
       pay_pending[name] = nil
+      pay_recv_count[req.target] = math.max(0, (pay_recv_count[req.target] or 1) - 1)
       if minetest.get_player_by_name(req.target) then
         minetest.chat_send_player(req.target, minetest.colorize("#AAAAAA",
           name .. " cancelled their Duglet transfer to you."))
@@ -489,6 +507,7 @@ minetest.register_chatcommand("pay_cancel", {
     local sender = param:match("^%s*(%S+)%s*$")
     if sender and pay_pending[sender] and pay_pending[sender].target == name then
       pay_pending[sender] = nil
+      pay_recv_count[name] = math.max(0, (pay_recv_count[name] or 1) - 1)
       if minetest.get_player_by_name(sender) then
         minetest.chat_send_player(sender, minetest.colorize("#AAAAAA",
           name .. " declined your Duglet transfer."))
@@ -657,6 +676,7 @@ minetest.register_globalstep(function(dtime)
     for sender, req in pairs(pay_pending) do
       if (now - req.ts) > PAY_TIMEOUT then
         pay_pending[sender] = nil
+        pay_recv_count[req.target] = math.max(0, (pay_recv_count[req.target] or 1) - 1)
         minetest.chat_send_player(sender, minetest.colorize("#AAAAAA",
           "Your pay request to " .. req.target .. " expired (not accepted within 90s)."))
       end
@@ -763,4 +783,4 @@ minetest.register_chatcommand("lucky_strike", {
   end,
 })
 
-minetest.log("action", "[dugaroo] mod loaded (G8: 1 ore = 1 Duglet, no items)")
+minetest.log("action", "[dugaroo] mod loaded (G8.1: redteam fixes — /pay neg guard + recv cap)")
