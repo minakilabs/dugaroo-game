@@ -39,6 +39,9 @@ jobs:
           ln -s "$GITHUB_WORKSPACE" "$GAMEPATH/games/dugaroo"
           printf 'gameid = dugaroo\nbackend = sqlite3\nplayer_backend = sqlite3\nauth_backend = sqlite3\n' \
             > "$GAMEPATH/worlds/testworld/world.mt"
+          # Minimal config: disable HTTP API (CivetServer) and use a free port
+          printf 'enable_http_api_server = false\nremote_port = 0\nport = 30999\n' \
+            > "$GAMEPATH/dugaroo-ci.conf"
           echo "GAMEPATH=$GAMEPATH" >> "$GITHUB_ENV"
 
       - name: Start headless server (30s) and check mod loads
@@ -50,7 +53,7 @@ jobs:
           timeout 30s "$SERVER" \
             --world "$GAMEPATH/worlds/testworld" \
             --gameid dugaroo \
-            --config /dev/null 2>&1 | tee "$LOG" || true
+            --config "$GAMEPATH/dugaroo-ci.conf" 2>&1 | tee "$LOG" || true
 
           echo "--- server log ---"
           cat "$LOG" || true
